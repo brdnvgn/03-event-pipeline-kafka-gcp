@@ -1,0 +1,6 @@
+project_id   = "your-gcp-project-id"
+region       = "europe-west1"
+zone         = "europe-west1-b"
+cluster_name = "kafka-lab"
+node_count   = 2
+machine_type = "e2-small"
