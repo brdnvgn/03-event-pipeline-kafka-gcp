@@ -1,0 +1,37 @@
+# Slim JMX rules for the lab (throughput + JVM). Applied via Helm metrics.jmx.existingConfigmap.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-jmx-config
+  namespace: kafka
+  labels:
+    app.kubernetes.io/part-of: kafka-lab
+data:
+  jmx-kafka-prometheus.yml: |
+    jmxUrl: service:jmx:rmi:///jndi/rmi://127.0.0.1:5555/jmxrmi
+    lowercaseOutputName: true
+    lowercaseOutputLabelNames: true
+    ssl: false
+    whitelistObjectNames:
+      - kafka.server:type=BrokerTopicMetrics,*
+      - java.lang:type=Memory,*
+      - java.lang:type=OperatingSystem,*
+      - java.lang:type=Threading,*
+    rules:
+      - pattern: kafka.server<type=BrokerTopicMetrics, name=(BytesInPerSec|BytesOutPerSec|MessagesInPerSec), topic=(.+)><>OneMinuteRate
+        name: kafka_server_brokertopicmetrics_$1
+        type: GAUGE
+        labels:
+          topic: "$2"
+      - pattern: kafka.server<type=BrokerTopicMetrics, name=(BytesInPerSec|BytesOutPerSec|MessagesInPerSec)><>OneMinuteRate
+        name: kafka_server_brokertopicmetrics_$1
+        type: GAUGE
+      - pattern: java.lang<type=Memory><HeapMemoryUsage>(used|committed|max)
+        name: jvm_memory_heap_$1
+        type: GAUGE
+      - pattern: java.lang<type=OperatingSystem><>(SystemCpuLoad|ProcessCpuLoad|AvailableProcessors)
+        name: jvm_os_$1
+        type: GAUGE
+      - pattern: java.lang<type=Threading><>(ThreadCount|DaemonThreadCount)
+        name: jvm_threads_$1
+        type: GAUGE
