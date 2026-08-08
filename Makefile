@@ -19,9 +19,16 @@ KAFKA_CHART_VERSION ?= 32.4.3
 KAFKA_VALUES ?= k8s/kafka/values.yaml
 CLUSTER_NAME ?= kafka-lab
 CLUSTER_ZONE ?= europe-west1-b
+APPS_NS ?= apps
+AR_REGION ?= europe-west1
+AR_REPO ?= kafka-lab
+IMAGE_TAG ?= latest
+PRODUCER_IMAGE ?= $(AR_REGION)-docker.pkg.dev/$(GCP_PROJECT_ID)/$(AR_REPO)/producer:$(IMAGE_TAG)
+CONSUMER_IMAGE ?= $(AR_REGION)-docker.pkg.dev/$(GCP_PROJECT_ID)/$(AR_REPO)/consumer:$(IMAGE_TAG)
 
 .PHONY: help setup-gcp unset-gcp tf-bootstrap tf-init tf-plan tf-apply tf-destroy \
-	kube-creds kafka-install kafka-topic kafka-status kafka-uninstall
+	kube-creds kafka-install kafka-topic kafka-status kafka-uninstall \
+	ar-bootstrap apps-build apps-push apps-deploy apps-status apps-logs apps-undeploy
 
 help:
 	@echo "Targets:"
@@ -37,6 +44,13 @@ help:
 	@echo "  kafka-topic      Create topic events (3 partitions) if missing"
 	@echo "  kafka-status     Show Kafka pods / services / topic hint"
 	@echo "  kafka-uninstall  Uninstall Kafka release (+ PVCs)"
+	@echo "  ar-bootstrap     Create Artifact Registry repo for app images"
+	@echo "  apps-build       Build producer/consumer images (linux/amd64)"
+	@echo "  apps-push        Push images to Artifact Registry"
+	@echo "  apps-deploy      Deploy producer + consumer to GKE"
+	@echo "  apps-status      Show app pods"
+	@echo "  apps-logs        Tail producer + consumer logs"
+	@echo "  apps-undeploy    Delete producer + consumer deployments"
 
 # Activate secrets/gcp-sa.json and select GCP_PROJECT_ID from .env
 setup-gcp:
@@ -131,3 +145,53 @@ kafka-uninstall:
 	-helm uninstall "$(KAFKA_RELEASE)" --namespace "$(KAFKA_NS)"
 	-kubectl delete pvc -n "$(KAFKA_NS)" -l app.kubernetes.io/instance="$(KAFKA_RELEASE)" --wait=false
 	@echo "Kafka release removed (namespace $(KAFKA_NS) kept)."
+
+# Artifact Registry repo for producer/consumer images.
+ar-bootstrap:
+	@test -n "$(GCP_PROJECT_ID)" || (echo "GCP_PROJECT_ID is empty"; exit 1)
+	@if gcloud artifacts repositories describe "$(AR_REPO)" \
+		--location="$(AR_REGION)" --project="$(GCP_PROJECT_ID)" >/dev/null 2>&1; then \
+		echo "Artifact Registry $(AR_REPO) already exists"; \
+	else \
+		gcloud artifacts repositories create "$(AR_REPO)" \
+			--repository-format=docker \
+			--location="$(AR_REGION)" \
+			--description="Kafka lab app images" \
+			--project="$(GCP_PROJECT_ID)"; \
+	fi
+	gcloud auth configure-docker "$(AR_REGION)-docker.pkg.dev" --quiet
+
+apps-build:
+	@test -n "$(GCP_PROJECT_ID)" || (echo "GCP_PROJECT_ID is empty"; exit 1)
+	docker build --platform linux/amd64 -t "$(PRODUCER_IMAGE)" producer
+	docker build --platform linux/amd64 -t "$(CONSUMER_IMAGE)" consumer
+
+apps-push: ar-bootstrap
+	docker push "$(PRODUCER_IMAGE)"
+	docker push "$(CONSUMER_IMAGE)"
+
+apps-deploy:
+	@test -n "$(GCP_PROJECT_ID)" || (echo "GCP_PROJECT_ID is empty"; exit 1)
+	kubectl apply -f k8s/apps/namespace.yaml
+	sed "s|IMAGE_PLACEHOLDER|$(PRODUCER_IMAGE)|g" k8s/apps/producer.yaml | kubectl apply -f -
+	sed "s|IMAGE_PLACEHOLDER|$(CONSUMER_IMAGE)|g" k8s/apps/consumer.yaml | kubectl apply -f -
+	kubectl rollout status deployment/producer -n "$(APPS_NS)" --timeout=3m
+	kubectl rollout status deployment/consumer -n "$(APPS_NS)" --timeout=3m
+	@$(MAKE) apps-status
+
+apps-status:
+	kubectl get pods -n "$(APPS_NS)" -o wide
+	@echo ""
+	@echo "Logs: make apps-logs"
+
+apps-logs:
+	@echo "=== producer ==="
+	-kubectl logs -n "$(APPS_NS)" -l app=producer --tail=20
+	@echo ""
+	@echo "=== consumer ==="
+	-kubectl logs -n "$(APPS_NS)" -l app=consumer --tail=20
+
+apps-undeploy:
+	-kubectl delete -f k8s/apps/producer.yaml --ignore-not-found
+	-kubectl delete -f k8s/apps/consumer.yaml --ignore-not-found
+	@echo "Apps removed (namespace $(APPS_NS) kept)."
