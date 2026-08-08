@@ -12,17 +12,31 @@ endif
 TF_DIR := terraform
 TFSTATE_BUCKET ?= $(GCP_PROJECT_ID)-tfstate
 
-.PHONY: help setup-gcp unset-gcp tf-bootstrap tf-init tf-plan tf-apply tf-destroy
+KAFKA_NS ?= kafka
+KAFKA_RELEASE ?= kafka
+KAFKA_CHART ?= oci://registry-1.docker.io/bitnamicharts/kafka
+KAFKA_CHART_VERSION ?= 32.4.3
+KAFKA_VALUES ?= k8s/kafka/values.yaml
+CLUSTER_NAME ?= kafka-lab
+CLUSTER_ZONE ?= europe-west1-b
+
+.PHONY: help setup-gcp unset-gcp tf-bootstrap tf-init tf-plan tf-apply tf-destroy \
+	kube-creds kafka-install kafka-topic kafka-status kafka-uninstall
 
 help:
 	@echo "Targets:"
-	@echo "  setup-gcp     Activate the local SA key and set the GCP project"
-	@echo "  unset-gcp     Switch back to GCP_USER_ACCOUNT (admin / APIs)"
-	@echo "  tf-bootstrap  Create the GCS bucket for Terraform state"
-	@echo "  tf-init       terraform init"
-	@echo "  tf-plan       terraform plan"
-	@echo "  tf-apply      terraform apply"
-	@echo "  tf-destroy    terraform destroy (stop GCP costs)"
+	@echo "  setup-gcp        Activate the local SA key and set the GCP project"
+	@echo "  unset-gcp        Switch back to GCP_USER_ACCOUNT (admin / APIs)"
+	@echo "  tf-bootstrap     Create the GCS bucket for Terraform state"
+	@echo "  tf-init          terraform init"
+	@echo "  tf-plan          terraform plan"
+	@echo "  tf-apply         terraform apply"
+	@echo "  tf-destroy       terraform destroy (stop GCP costs)"
+	@echo "  kube-creds       Fetch GKE credentials into kubeconfig"
+	@echo "  kafka-install    Install Bitnami Kafka (KRaft) via Helm"
+	@echo "  kafka-topic      Create topic events (3 partitions) if missing"
+	@echo "  kafka-status     Show Kafka pods / services / topic hint"
+	@echo "  kafka-uninstall  Uninstall Kafka release (+ PVCs)"
 
 # Activate secrets/gcp-sa.json and select GCP_PROJECT_ID from .env
 setup-gcp:
@@ -72,3 +86,48 @@ tf-apply:
 
 tf-destroy:
 	cd $(TF_DIR) && terraform destroy
+
+# Fetch kubeconfig for the lab cluster (needs gke-gcloud-auth-plugin on PATH).
+kube-creds:
+	@test -n "$(GCP_PROJECT_ID)" || (echo "GCP_PROJECT_ID is empty — source .env or run make setup-gcp"; exit 1)
+	gcloud container clusters get-credentials "$(CLUSTER_NAME)" \
+		--zone "$(CLUSTER_ZONE)" \
+		--project "$(GCP_PROJECT_ID)"
+
+# Install Kafka (namespace + Helm release). Idempotent upgrade.
+# --wait=hookOnly: don't block forever if the provisioning Job can't schedule on tiny nodes.
+kafka-install:
+	@test -f "$(KAFKA_VALUES)" || (echo "Missing $(KAFKA_VALUES)"; exit 1)
+	kubectl create namespace "$(KAFKA_NS)" --dry-run=client -o yaml | kubectl apply -f -
+	helm upgrade --install "$(KAFKA_RELEASE)" "$(KAFKA_CHART)" \
+		--version "$(KAFKA_CHART_VERSION)" \
+		--namespace "$(KAFKA_NS)" \
+		--values "$(KAFKA_VALUES)" \
+		--wait=hookOnly \
+		--timeout 10m
+	@echo "Waiting for broker Ready..."
+	kubectl rollout status statefulset/$(KAFKA_RELEASE)-controller -n "$(KAFKA_NS)" --timeout=5m
+	@$(MAKE) kafka-topic
+	@$(MAKE) kafka-status
+
+# Ensure topic "events" exists (3 partitions). Safe to re-run.
+kafka-topic:
+	kubectl exec -n "$(KAFKA_NS)" $(KAFKA_RELEASE)-controller-0 -c kafka -- \
+		kafka-topics.sh --bootstrap-server localhost:9092 \
+		--create --if-not-exists \
+		--topic events --partitions 3 --replication-factor 1
+
+kafka-status:
+	@echo "=== pods ==="
+	kubectl get pods -n "$(KAFKA_NS)" -o wide
+	@echo ""
+	@echo "=== services ==="
+	kubectl get svc -n "$(KAFKA_NS)"
+	@echo ""
+	@echo "Bootstrap (in-cluster): $(KAFKA_RELEASE).$(KAFKA_NS).svc.cluster.local:9092"
+	@echo "Topic: events (3 partitions) — created by the provisioning job if enabled"
+
+kafka-uninstall:
+	-helm uninstall "$(KAFKA_RELEASE)" --namespace "$(KAFKA_NS)"
+	-kubectl delete pvc -n "$(KAFKA_NS)" -l app.kubernetes.io/instance="$(KAFKA_RELEASE)" --wait=false
+	@echo "Kafka release removed (namespace $(KAFKA_NS) kept)."
