@@ -28,9 +28,9 @@ variable "node_count" {
 }
 
 variable "machine_type" {
-  description = "GCE machine type for nodes"
+  description = "GCE machine type for nodes (e2-medium recommended: Kafka + system pods need ~4Gi)"
   type        = string
-  default     = "e2-small"
+  default     = "e2-medium"
 }
 
 variable "disk_size_gb" {
