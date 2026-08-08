@@ -1,0 +1,33 @@
+# JMX exporter runs as a Bitnami Kafka sidecar (k8s/kafka/values.yaml → metrics.jmx).
+# Service created by the chart: kafka-jmx-metrics.kafka.svc.cluster.local:5556
+#
+# Useful series (broker throughput / JVM — names lowercased by exporter):
+#   kafka_server_brokertopicmetrics_messagesinpersec
+#   kafka_server_brokertopicmetrics_bytesinpersec
+#   jvm_memory_heap_used
+#
+# Consumer lag comes from kafka-exporter (kafka-exporter.yaml), not JMX:
+#   kafka_consumergroup_lag
+---
+# Ensure Prometheus (namespace monitoring) can scrape the JMX port.
+# Bitnami NetworkPolicy already opens 5556; this widens ingress explicitly if needed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kafka-jmx-scrape
+  namespace: kafka
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: kafka
+      app.kubernetes.io/component: controller-eligible
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 5556

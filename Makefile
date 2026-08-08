@@ -26,31 +26,39 @@ IMAGE_TAG ?= latest
 PRODUCER_IMAGE ?= $(AR_REGION)-docker.pkg.dev/$(GCP_PROJECT_ID)/$(AR_REPO)/producer:$(IMAGE_TAG)
 CONSUMER_IMAGE ?= $(AR_REGION)-docker.pkg.dev/$(GCP_PROJECT_ID)/$(AR_REPO)/consumer:$(IMAGE_TAG)
 
+MONITORING_NS ?= monitoring
+
 .PHONY: help setup-gcp unset-gcp tf-bootstrap tf-init tf-plan tf-apply tf-destroy \
 	kube-creds kafka-install kafka-topic kafka-status kafka-uninstall \
-	ar-bootstrap apps-build apps-push apps-deploy apps-status apps-logs apps-undeploy
+	ar-bootstrap apps-build apps-push apps-deploy apps-status apps-logs apps-undeploy \
+	monitoring-install monitoring-status monitoring-ui monitoring-query monitoring-uninstall
 
 help:
 	@echo "Targets:"
-	@echo "  setup-gcp        Activate the local SA key and set the GCP project"
-	@echo "  unset-gcp        Switch back to GCP_USER_ACCOUNT (admin / APIs)"
-	@echo "  tf-bootstrap     Create the GCS bucket for Terraform state"
-	@echo "  tf-init          terraform init"
-	@echo "  tf-plan          terraform plan"
-	@echo "  tf-apply         terraform apply"
-	@echo "  tf-destroy       terraform destroy (stop GCP costs)"
-	@echo "  kube-creds       Fetch GKE credentials into kubeconfig"
-	@echo "  kafka-install    Install Bitnami Kafka (KRaft) via Helm"
-	@echo "  kafka-topic      Create topic events (3 partitions) if missing"
-	@echo "  kafka-status     Show Kafka pods / services / topic hint"
-	@echo "  kafka-uninstall  Uninstall Kafka release (+ PVCs)"
-	@echo "  ar-bootstrap     Create Artifact Registry repo for app images"
-	@echo "  apps-build       Build producer/consumer images (linux/amd64)"
-	@echo "  apps-push        Push images to Artifact Registry"
-	@echo "  apps-deploy      Deploy producer + consumer to GKE"
-	@echo "  apps-status      Show app pods"
-	@echo "  apps-logs        Tail producer + consumer logs"
-	@echo "  apps-undeploy    Delete producer + consumer deployments"
+	@echo "  setup-gcp             Activate the local SA key and set the GCP project"
+	@echo "  unset-gcp             Switch back to GCP_USER_ACCOUNT (admin / APIs)"
+	@echo "  tf-bootstrap          Create the GCS bucket for Terraform state"
+	@echo "  tf-init               terraform init"
+	@echo "  tf-plan               terraform plan"
+	@echo "  tf-apply              terraform apply"
+	@echo "  tf-destroy            terraform destroy (stop GCP costs)"
+	@echo "  kube-creds            Fetch GKE credentials into kubeconfig"
+	@echo "  kafka-install         Install Bitnami Kafka (KRaft) via Helm"
+	@echo "  kafka-topic           Create topic events (3 partitions) if missing"
+	@echo "  kafka-status          Show Kafka pods / services / topic hint"
+	@echo "  kafka-uninstall       Uninstall Kafka release (+ PVCs)"
+	@echo "  ar-bootstrap          Create Artifact Registry repo for app images"
+	@echo "  apps-build            Build producer/consumer images (linux/amd64)"
+	@echo "  apps-push             Push images to Artifact Registry"
+	@echo "  apps-deploy           Deploy producer + consumer to GKE"
+	@echo "  apps-status           Show app pods"
+	@echo "  apps-logs             Tail producer + consumer logs"
+	@echo "  apps-undeploy         Delete producer + consumer deployments"
+	@echo "  monitoring-install    Enable Kafka JMX + deploy Prometheus / kafka-exporter"
+	@echo "  monitoring-status     Show monitoring pods and Prometheus targets hint"
+	@echo "  monitoring-ui         Port-forward Prometheus UI to localhost:9090"
+	@echo "  monitoring-query      Print sample PromQL for lag / throughput"
+	@echo "  monitoring-uninstall  Remove Prometheus stack (keeps Kafka JMX sidecar)"
 
 # Activate secrets/gcp-sa.json and select GCP_PROJECT_ID from .env
 setup-gcp:
@@ -195,3 +203,56 @@ apps-undeploy:
 	-kubectl delete -f k8s/apps/producer.yaml --ignore-not-found
 	-kubectl delete -f k8s/apps/consumer.yaml --ignore-not-found
 	@echo "Apps removed (namespace $(APPS_NS) kept)."
+
+# Enable JMX sidecar on Kafka, then deploy kafka-exporter + Prometheus.
+monitoring-install:
+	@test -f "$(KAFKA_VALUES)" || (echo "Missing $(KAFKA_VALUES)"; exit 1)
+	kubectl apply -f monitoring/namespace.yaml
+	kubectl apply -f monitoring/jmx-configmap.yaml
+	helm upgrade --install "$(KAFKA_RELEASE)" "$(KAFKA_CHART)" \
+		--version "$(KAFKA_CHART_VERSION)" \
+		--namespace "$(KAFKA_NS)" \
+		--values "$(KAFKA_VALUES)" \
+		--wait=hookOnly \
+		--timeout 10m
+	kubectl rollout status statefulset/$(KAFKA_RELEASE)-controller -n "$(KAFKA_NS)" --timeout=5m
+	kubectl apply -f monitoring/kafka-jmx-exporter.yaml
+	kubectl apply -f monitoring/kafka-exporter.yaml
+	kubectl apply -f monitoring/prometheus.yaml
+	kubectl rollout status deployment/kafka-exporter -n "$(MONITORING_NS)" --timeout=3m
+	kubectl rollout status deployment/prometheus -n "$(MONITORING_NS)" --timeout=3m
+	@$(MAKE) monitoring-status
+	@$(MAKE) monitoring-query
+
+monitoring-status:
+	@echo "=== monitoring pods ==="
+	kubectl get pods -n "$(MONITORING_NS)" -o wide
+	@echo ""
+	@echo "=== kafka containers (expect kafka + jmx-exporter) ==="
+	-kubectl get pod -n "$(KAFKA_NS)" -l app.kubernetes.io/component=controller-eligible \
+		-o jsonpath='{range .items[*]}{.metadata.name}{" => "}{range .spec.containers[*]}{.name}{" "}{end}{"\n"}{end}'
+	@echo ""
+	@echo "UI: make monitoring-ui   then open http://localhost:9090"
+
+monitoring-ui:
+	@echo "Prometheus UI → http://localhost:9090"
+	@echo "Targets     → http://localhost:9090/targets"
+	@echo "Try query   → kafka_consumergroup_lag"
+	kubectl -n "$(MONITORING_NS)" port-forward svc/prometheus 9090:9090
+
+monitoring-query:
+	@echo "Sample PromQL (paste in Prometheus UI):"
+	@echo "  # Consumer lag (health metric #1)"
+	@echo "  kafka_consumergroup_lag{consumergroup=\"events-workers\",topic=\"events\"}"
+	@echo ""
+	@echo "  # Messages in / sec (broker, via JMX OneMinuteRate)"
+	@echo "  kafka_server_brokertopicmetrics_messagesinpersec"
+	@echo ""
+	@echo "  # Topic offsets via kafka-exporter"
+	@echo "  kafka_topic_partition_current_offset{topic=\"events\"}"
+
+monitoring-uninstall:
+	-kubectl delete -f monitoring/prometheus.yaml --ignore-not-found
+	-kubectl delete -f monitoring/kafka-exporter.yaml --ignore-not-found
+	-kubectl delete -f monitoring/kafka-jmx-exporter.yaml --ignore-not-found
+	@echo "Prometheus stack removed. Re-run kafka-install with metrics.jmx.enabled=false to drop the sidecar."

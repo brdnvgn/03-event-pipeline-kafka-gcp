@@ -49,6 +49,10 @@ controller:
   replicaCount: 1
   controllerOnly: false
   heapOpts: "-Xmx512m -Xms256m"
+  # Make JMX RMI stubs reachable by the sidecar on localhost.
+  extraEnvVars:
+    - name: JAVA_TOOL_OPTIONS
+      value: "-Djava.rmi.server.hostname=127.0.0.1"
   resources:
     requests:
       cpu: 100m
@@ -86,4 +90,17 @@ provisioning:
 
 metrics:
   jmx:
-    enabled: false
+    enabled: true
+    existingConfigmap: kafka-jmx-config
+    image:
+      registry: docker.io
+      repository: bitnamilegacy/jmx-exporter
+      tag: 1.4.0-debian-12-r0
+    resources:
+      requests:
+        cpu: 25m
+        memory: 96Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi
+
